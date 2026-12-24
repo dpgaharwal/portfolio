@@ -767,7 +767,7 @@
   var POOL_MAX = narrow ? 5 : 6;      /* ceiling when a section drops in all at once */
   if (finaleCap) finaleCap.innerHTML = '<b>assembled live by ' + COUNT + ' cursors</b> · press <b>R</b> to replay · <b>A</b> for slow glide';
 
-  var cursors = [], tweens = [], rafOn = false;
+  var cursors = [];
   var generation = 0, speedMul = 1;
   var builtCount = 0, finished = false;
 
@@ -784,7 +784,9 @@
       var sy = window.scrollY + 120 + (i % 6) * 70;
       el.style.transform = 'translate3d(' + sx + 'px,' + sy + 'px,0)';
       document.body.appendChild(el);
-      cursors.push({ el: el, color: color, name: CREW[i][0], role: CREW[i][1], x: sx, y: sy, busy: false, hidden: true });
+      cursors.push({ el: el, color: color, name: CREW[i][0], role: CREW[i][1], x: sx, y: sy,
+        tx: sx, ty: sy, vx: 0, vy: 0, hasTarget: false, t0: 0, maxDur: 800, res: null,
+        busy: false, hidden: true });
     }
     var av = document.getElementById('avatars');
     if (av && !av.children.length) {
@@ -806,38 +808,64 @@
     c.el.style.opacity = '0';
   }
 
-  /* one rAF loop drives every cursor: transform writes only, never layout */
-  function startLoop() { if (!rafOn) { rafOn = true; requestAnimationFrame(stepTweens); } }
-  function stepTweens(now) {
+  /* One rAF loop drives every cursor: transform writes only, never layout.
+     Motion is a critically damped spring rather than an ease from rest, so a
+     cursor retargeted mid-flight keeps its velocity and glides from one block
+     to the next instead of stopping and starting. A hard time cap guarantees
+     a spring can never hold a build chain hostage. */
+  var SPRING_K = 900, SPRING_D = 60;
+  var rafOn = false, lastTs = 0;
+  function startLoop() { if (!rafOn) { rafOn = true; requestAnimationFrame(stepCursors); } }
+  function place(c) { c.el.style.transform = 'translate3d(' + Math.round(c.x) + 'px,' + Math.round(c.y) + 'px,0)'; }
+  function stepCursors(now) {
     rafOn = false;
-    for (var i = tweens.length - 1; i >= 0; i--) {
-      var t = tweens[i];
-      var k = (now - t.t0) / t.dur;
-      if (k > 1) k = 1;
-      if (k < 0) k = 0;
-      var e = k < 0.5 ? 2 * k * k : 1 - Math.pow(-2 * k + 2, 2) / 2;
-      t.c.x = t.fx + (t.tx - t.fx) * e;
-      t.c.y = t.fy + (t.ty - t.fy) * e;
-      t.c.el.style.transform = 'translate3d(' + Math.round(t.c.x) + 'px,' + Math.round(t.c.y) + 'px,0)';
-      if (k === 1) { tweens.splice(i, 1); t.res(); }
+    var dt = lastTs ? Math.min(now - lastTs, 50) : 16.7;
+    lastTs = now;
+    var moving = false;
+    for (var i = 0; i < cursors.length; i++) {
+      var c = cursors[i];
+      if (!c.hasTarget) continue;
+      var sub = Math.max(1, Math.ceil(dt / 8)), h = (dt / speedMul) / 1000 / sub, s2;
+      for (s2 = 0; s2 < sub; s2++) {
+        c.vx += (SPRING_K * (c.tx - c.x) - SPRING_D * c.vx) * h;
+        c.vy += (SPRING_K * (c.ty - c.y) - SPRING_D * c.vy) * h;
+        c.x += c.vx * h; c.y += c.vy * h;
+      }
+      place(c);
+      var dx = c.tx - c.x, dy = c.ty - c.y;
+      /* close enough to be indistinguishable: finish the move and let the
+         chain continue, rather than waiting for a dead stop */
+      var settled = dx * dx + dy * dy < 36 && c.vx * c.vx + c.vy * c.vy < 3600;
+      if (settled || now - c.t0 > c.maxDur) {
+        c.x = c.tx; c.y = c.ty; c.vx = 0; c.vy = 0;
+        c.hasTarget = false;
+        place(c);
+        var res = c.res; c.res = null;
+        if (res) res();
+      } else moving = true;
     }
-    if (tweens.length) startLoop();
+    if (moving) startLoop();
+    else lastTs = 0;
   }
   function moveTo(c, x, y, dur) {
     x = Math.max(window.scrollX + 2, Math.min(x, window.scrollX + window.innerWidth - 120));
     y = Math.max(window.scrollY + 6, Math.min(y, window.scrollY + window.innerHeight - 36));
-    dur = Math.max(1, (dur || 240) * speedMul);
     return new Promise(function (res) {
-      for (var i = tweens.length - 1; i >= 0; i--) {
-        if (tweens[i].c === c) { var old = tweens[i]; tweens.splice(i, 1); old.res(); }
-      }
-      tweens.push({ c: c, fx: c.x, fy: c.y, tx: x, ty: y, t0: performance.now(), dur: dur, res: res });
+      var prev = c.res; c.res = null;
+      if (prev) prev();                       /* the old move ends where it is */
+      c.tx = x; c.ty = y; c.hasTarget = true;
+      c.t0 = performance.now();
+      c.maxDur = Math.max(380, (dur || 240) * speedMul * 2.2);
+      c.res = res;
       startLoop();
     });
   }
   function cancelTweens() {
-    var list = tweens; tweens = [];
-    list.forEach(function (t) { try { t.res(); } catch (e) {} });
+    cursors.forEach(function (c) {
+      c.hasTarget = false; c.vx = 0; c.vy = 0;
+      var res = c.res; c.res = null;
+      if (res) { try { res(); } catch (e) {} }
+    });
   }
   function freeCursor(preferRole) {
     var pool = cursors.filter(function (c) { return !c.busy; });
